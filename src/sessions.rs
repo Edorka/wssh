@@ -72,8 +72,7 @@ fn handle_session_command(
     }
 }
 
-pub fn attend_message<'a>(command: String, sessions: &'a Sessions) -> (String, Option<Session>) {
-    let request: Result<SeqRequest, _> = serde_json::from_str(&command);
+pub fn attend_message<'a>(command: String, sessions: &'a Sessions) -> (String, Option<Session>) {    let request: Result<SeqRequest, _> = serde_json::from_str(&command);
     match request {
         Ok(req) => {
             match &req.msg {
@@ -92,7 +91,7 @@ pub fn attend_message<'a>(command: String, sessions: &'a Sessions) -> (String, O
                 id: req.id,
                 msg: outcome,
             };
-            debug!("Replied: {:?}", response);
+            debug!("Replied: {}", reply_summary(&response.msg));
             (serde_json::to_string(&response).unwrap(), new_state)
         }
         Err(e) => {
@@ -104,6 +103,20 @@ pub fn attend_message<'a>(command: String, sessions: &'a Sessions) -> (String, O
             debug!("Replied with error: {:?}", response);
             (serde_json::to_string(&response).unwrap(), None)
         }
+    }
+}
+
+/// Log-safe reply summary: omits command output and session tokens.
+fn reply_summary(response: &Response) -> String {
+    match response {
+        Response::Outcome { code, .. } => format!("Outcome(exit {code}, output omitted)"),
+        Response::Authentication { code, .. } => {
+            format!("Authentication(code {code}, token hidden)")
+        }
+        Response::Pong { new_token, .. } => {
+            format!("Pong(new_token: {})", new_token.is_some())
+        }
+        _ => format!("{response:?}"),
     }
 }
 
@@ -126,13 +139,14 @@ pub fn attend_session_message(
                 ),
             }
             let (outcome, rotated) = handle_session_command(req.msg, session, sessions);
-            // Touched before handling would hide an elapsed period from the
-            // Ping's rotation check; a pending token is still offered below.
+            // Refresh after handling: touching first would hide an elapsed
+            // period from the Ping's rotation check.
+            sessions.touch(session.token);
             let response = SeqResponse {
                 id: req.id,
                 msg: outcome,
             };
-            debug!("Replied: {:?}", response);
+            debug!("Replied: {}", reply_summary(&response.msg));
             (serde_json::to_string(&response).unwrap(), rotated)
         }
         Err(e) => {

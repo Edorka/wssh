@@ -93,23 +93,25 @@ impl ShellProvider for SSHClient {
         }
 
         // unread stderr above the channel window (~2MiB) blocks the process
-        // remotely and hangs stdout reading; drain it concurrently. stderr is
-        // drained to prevent the deadlock, its content is not returned.
+        // remotely and hangs stdout reading; discard it concurrently and
+        // byte-for-byte (no decoding, no buffering in memory).
         let mut stderr_stream = channel.stderr();
         let stderr_thread = thread::spawn(move || {
-            let mut drain = String::new();
-            let _ = stderr_stream.read_to_string(&mut drain);
+            let _ = std::io::copy(&mut stderr_stream, &mut std::io::sink());
         });
 
         let mut s = String::new();
-        if let Err(e) = channel.read_to_string(&mut s) {
-            error!("Failed to read command output: {}", e);
-            return RunResult::Err(RunOutput(format!("Failed to read command output: {}", e), -6));
+        let stdout_result = channel.read_to_string(&mut s);
+
+        // join first so even the stdout error path does not leak the reader
+        if stderr_thread.join().is_err() {
+            error!("stderr reader panicked");
+            return RunResult::Err(RunOutput("Failed to read command stderr".to_string(), -8));
         }
 
-        if let Err(e) = stderr_thread.join() {
-            error!("stderr reader panicked: {:?}", e);
-            return RunResult::Err(RunOutput("Failed to read command stderr".to_string(), -8));
+        if let Err(e) = stdout_result {
+            error!("Failed to read command output: {}", e);
+            return RunResult::Err(RunOutput(format!("Failed to read command output: {}", e), -6));
         }
 
         if let Err(e) = channel.wait_close() {
