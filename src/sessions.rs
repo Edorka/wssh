@@ -9,8 +9,9 @@ use std::time::{Duration, Instant};
 use std::{collections::HashMap, sync::Mutex};
 use log::{debug, error, info};
 
-// Sessions idle longer than this are evicted on the next login; they held live
-// SSH connections, so uncapped growth exhausts sshd's MaxSessions.
+// Sessions idle (no seen request) longer than this are evicted on the next
+// login; they held live SSH connections, so uncapped growth exhausts sshd's
+// MaxSessions.
 const IDLE_CAP: Duration = Duration::from_secs(3600);
 
 pub struct Session {
@@ -22,7 +23,7 @@ pub struct Session {
 pub struct SessionEntry {
     pub shell: Shell,
     pub pending_token: Option<u64>,
-    pub last_rotation: Instant,
+    pub last_activity: Instant,
 }
 
 pub struct Sessions {
@@ -112,6 +113,8 @@ pub fn attend_session_message(
                 serde_json::to_string_pretty(&req).unwrap()
             );
             let (outcome, rotated) = handle_session_command(req.msg, session, sessions);
+            // Touched before handling would hide an elapsed period from the
+            // Ping's rotation check; a pending token is still offered below.
             let response = SeqResponse {
                 id: req.id,
                 msg: outcome,
@@ -177,10 +180,13 @@ impl Sessions {
             rotation_period,
         }
     }
+    fn evict_idle(&self) {
+        let mut entries = self.entries.lock().unwrap();
+        // Expired entries free their SSH connection only here; no background sweep.
+        entries.retain(|_, entry| entry.last_activity.elapsed() < IDLE_CAP);
+    }
     fn store_session(&self, session: Shell) -> u64 {
         let entries = &mut self.entries.lock().unwrap();
-        // Expired entries free their SSH connection only here; no background sweep.
-        entries.retain(|_, entry| entry.last_rotation.elapsed() < IDLE_CAP);
         let mut rng = rand::thread_rng();
         let token = rng.gen::<u64>();
         entries.insert(
@@ -188,10 +194,17 @@ impl Sessions {
             SessionEntry {
                 shell: session,
                 pending_token: None,
-                last_rotation: Instant::now(),
+                last_activity: Instant::now(),
             },
         );
         token
+    }
+    /// Marks a session as seen; also the clock rotation measures from.
+    fn touch(&self, token: u64) {
+        let mut entries = self.entries.lock().unwrap();
+        if let Some(entry) = entries.get_mut(&token) {
+            entry.last_activity = Instant::now();
+        }
     }
     fn maybe_rotate(&self, token: u64) -> Option<u64> {
         let period = self.rotation_period?;
@@ -200,7 +213,7 @@ impl Sessions {
         if let Some(pending) = entry.pending_token {
             return Some(pending);
         }
-        if entry.last_rotation.elapsed() < period {
+        if entry.last_activity.elapsed() < period {
             return None;
         }
         let mut rng = rand::thread_rng();
@@ -226,12 +239,14 @@ impl Sessions {
         }
         let mut entry = entries.remove(&current_token).unwrap();
         entry.pending_token = None;
-        entry.last_rotation = Instant::now();
+        entry.last_activity = Instant::now();
         entries.insert(new_token, entry);
         info!("Session token rotated: {} -> {}", current_token, new_token);
         (Response::Acknowledged { code: 0 }, Some(new_token))
     }
     pub fn do_login<'a>(&self, user: String, password: String) -> (Response, Option<Session>) {
+        // Evict before connecting so the new login frees stale SSH slots first.
+        self.evict_idle();
         match self.provider.connect(&self.target, &user, &password) {
             Err(RunOutput(response, code)) => (
                 Response::Authentication {
@@ -441,7 +456,7 @@ mod tests {
             .returning(|_, _, _| Ok(Shell::new().unwrap()));
 
         let sessions = Sessions::new("localhost:22", mock_ssh_connect, true, None);
-        // A stale-looking entry: last_rotation older than IDLE_CAP
+        // A stale-looking entry: last_activity older than IDLE_CAP
         let stale = Shell::new().unwrap();
         let mut rng = rand::thread_rng();
         sessions.entries.lock().unwrap().insert(
@@ -449,7 +464,7 @@ mod tests {
             SessionEntry {
                 shell: stale,
                 pending_token: None,
-                last_rotation: Instant::now() - IDLE_CAP - Duration::from_secs(1),
+                last_activity: Instant::now() - IDLE_CAP - Duration::from_secs(1),
             },
         );
 
@@ -458,8 +473,38 @@ mod tests {
         let entries = sessions.entries.lock().unwrap();
         assert_eq!(entries.values().count(), 1);
         for entry in entries.values() {
-            assert!(entry.last_rotation.elapsed() < IDLE_CAP);
+            assert!(entry.last_activity.elapsed() < IDLE_CAP);
         }
+    }
+
+    #[test]
+    fn test_touched_active_session_survives_eviction() {
+        let mut mock_ssh_connect = MockShellProvider::new();
+        mock_ssh_connect
+            .expect_connect()
+            .returning(|_, _, _| Ok(Shell::new().unwrap()));
+
+        let sessions = Sessions::new("localhost:22", mock_ssh_connect, true, None);
+        // An entry that logged in over an hour ago but has been active since
+        let mut rng = rand::thread_rng();
+        let old_token = rng.gen::<u64>();
+        let old_shell = Shell::new().unwrap();
+        sessions.entries.lock().unwrap().insert(
+            old_token,
+            SessionEntry {
+                shell: old_shell,
+                pending_token: None,
+                last_activity: Instant::now() - IDLE_CAP - Duration::from_secs(1),
+            },
+        );
+        // Activity (a session message) refreshes the idle clock
+        sessions.touch(old_token);
+
+        sessions.do_login("user".to_string(), "password".to_string());
+
+        let entries = sessions.entries.lock().unwrap();
+        assert_eq!(entries.values().count(), 2);
+        assert!(entries.contains_key(&old_token));
     }
 
     #[test]
