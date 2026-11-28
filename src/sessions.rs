@@ -9,6 +9,10 @@ use std::time::{Duration, Instant};
 use std::{collections::HashMap, sync::Mutex};
 use log::{debug, error, info};
 
+// Sessions idle longer than this are evicted on the next login; they held live
+// SSH connections, so uncapped growth exhausts sshd's MaxSessions.
+const IDLE_CAP: Duration = Duration::from_secs(3600);
+
 pub struct Session {
     pub shell: Shell,
     pub token: u64,
@@ -175,6 +179,8 @@ impl Sessions {
     }
     fn store_session(&self, session: Shell) -> u64 {
         let entries = &mut self.entries.lock().unwrap();
+        // Expired entries free their SSH connection only here; no background sweep.
+        entries.retain(|_, entry| entry.last_rotation.elapsed() < IDLE_CAP);
         let mut rng = rand::thread_rng();
         let token = rng.gen::<u64>();
         entries.insert(
@@ -425,6 +431,35 @@ mod tests {
         let session = session.unwrap();
         std::thread::sleep(Duration::from_millis(10));
         assert_eq!(sessions.maybe_rotate(session.token), None);
+    }
+
+    #[test]
+    fn test_idle_sessions_evicted_on_next_login() {
+        let mut mock_ssh_connect = MockShellProvider::new();
+        mock_ssh_connect
+            .expect_connect()
+            .returning(|_, _, _| Ok(Shell::new().unwrap()));
+
+        let sessions = Sessions::new("localhost:22", mock_ssh_connect, true, None);
+        // A stale-looking entry: last_rotation older than IDLE_CAP
+        let stale = Shell::new().unwrap();
+        let mut rng = rand::thread_rng();
+        sessions.entries.lock().unwrap().insert(
+            rng.gen::<u64>(),
+            SessionEntry {
+                shell: stale,
+                pending_token: None,
+                last_rotation: Instant::now() - IDLE_CAP - Duration::from_secs(1),
+            },
+        );
+
+        sessions.do_login("user".to_string(), "password".to_string());
+
+        let entries = sessions.entries.lock().unwrap();
+        assert_eq!(entries.values().count(), 1);
+        for entry in entries.values() {
+            assert!(entry.last_rotation.elapsed() < IDLE_CAP);
+        }
     }
 
     #[test]
