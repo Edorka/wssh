@@ -76,10 +76,17 @@ pub fn attend_message<'a>(command: String, sessions: &'a Sessions) -> (String, O
     let request: Result<SeqRequest, _> = serde_json::from_str(&command);
     match request {
         Ok(req) => {
-            debug!(
-                "Requested: {:?}",
-                serde_json::to_string_pretty(&req).unwrap()
-            );
+            match &req.msg {
+                // The Login payload holds the password in cleartext; never
+                // serialize it.
+                Request::Login { user, .. } => {
+                    debug!("Login request (user: {:?}, password hidden)", user)
+                }
+                _ => debug!(
+                    "Requested: {:?}",
+                    serde_json::to_string_pretty(&req).unwrap()
+                ),
+            }
             let (outcome, new_state) = handle_anonymous_command(req.msg, sessions);
             let response = SeqResponse {
                 id: req.id,
@@ -108,10 +115,16 @@ pub fn attend_session_message(
     let request: Result<SeqRequest, _> = serde_json::from_str(&command);
     match request {
         Ok(req) => {
-            debug!(
-                "Requested: {:?}",
-                serde_json::to_string_pretty(&req).unwrap()
-            );
+            match &req.msg {
+                // guard against future Login-in-session variants leaking
+                Request::Login { user, .. } => {
+                    debug!("Login request (user: {:?}, password hidden)", user)
+                }
+                _ => debug!(
+                    "Requested: {:?}",
+                    serde_json::to_string_pretty(&req).unwrap()
+                ),
+            }
             let (outcome, rotated) = handle_session_command(req.msg, session, sessions);
             // Touched before handling would hide an elapsed period from the
             // Ping's rotation check; a pending token is still offered below.
@@ -146,7 +159,8 @@ impl Session {
         let _ = &self.shell;
         match self.provider.run_command(&self.shell, command) {
             RunResult::Ok(RunOutput(response, code)) => {
-                info!("DONE {command}: {response}");
+                // Output may hold secrets read from the machine; log exit only.
+                info!("DONE {command}: exit {code}");
                 Response::Outcome { response, code }
             }
             RunResult::Err(RunOutput(reason, code)) => {
