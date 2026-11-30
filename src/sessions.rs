@@ -72,14 +72,21 @@ fn handle_session_command(
     }
 }
 
-pub fn attend_message<'a>(command: String, sessions: &'a Sessions) -> (String, Option<Session>) {    let request: Result<SeqRequest, _> = serde_json::from_str(&command);
+pub fn attend_message<'a>(command: String, sessions: &'a Sessions) -> (String, Option<Session>) {
+    let request: Result<SeqRequest, _> = serde_json::from_str(&command);
     match request {
         Ok(req) => {
             match &req.msg {
-                // The Login payload holds the password in cleartext; never
-                // serialize it.
+                // Login holds the cleartext password; Previous/Acknowledge
+                // hold bearer tokens. None of them are ever serialized here.
                 Request::Login { user, .. } => {
                     debug!("Login request (user: {:?}, password hidden)", user)
+                }
+                Request::Previous { token: Some(_) } => {
+                    debug!("Previous request (token: hidden)")
+                }
+                Request::Acknowledge { token: Some(_) } => {
+                    debug!("Acknowledge request (token: hidden)")
                 }
                 _ => debug!(
                     "Requested: {:?}",
@@ -129,9 +136,16 @@ pub fn attend_session_message(
     match request {
         Ok(req) => {
             match &req.msg {
-                // guard against future Login-in-session variants leaking
+                // Login holds the cleartext password; Previous/Acknowledge
+                // hold bearer tokens. None of them are ever serialized here.
                 Request::Login { user, .. } => {
                     debug!("Login request (user: {:?}, password hidden)", user)
+                }
+                Request::Previous { token: Some(_) } => {
+                    debug!("Previous request (token: hidden)")
+                }
+                Request::Acknowledge { token: Some(_) } => {
+                    debug!("Acknowledge request (token: hidden)")
                 }
                 _ => debug!(
                     "Requested: {:?}",
@@ -269,7 +283,8 @@ impl Sessions {
         entry.pending_token = None;
         entry.last_activity = Instant::now();
         entries.insert(new_token, entry);
-        info!("Session token rotated: {} -> {}", current_token, new_token);
+        // Tokens are bearer credentials; never log their values.
+        info!("Session token rotated");
         (Response::Acknowledged { code: 0 }, Some(new_token))
     }
     pub fn do_login<'a>(&self, user: String, password: String) -> (Response, Option<Session>) {
