@@ -2,6 +2,7 @@ use ssh2::{Channel, ErrorCode, KeyboardInteractivePrompt, Prompt, Session};
 use std::io::Read;
 use std::marker::{Send, Sync};
 use std::net::TcpStream; // In order to use Channel::read_to_string()
+use std::thread;
 use log::error;
 
 #[derive(Debug)]
@@ -90,13 +91,29 @@ impl ShellProvider for SSHClient {
             error!("Failed to execute command '{}': {}", command, e);
             return RunResult::Err(RunOutput(format!("Failed to execute command '{}': {}", command, e), -5));
         }
-        
+
+        // unread stderr above the channel window (~2MiB) blocks the process
+        // remotely and hangs stdout reading; discard it concurrently and
+        // byte-for-byte (no decoding, no buffering in memory).
+        let mut stderr_stream = channel.stderr();
+        let stderr_thread = thread::spawn(move || {
+            let _ = std::io::copy(&mut stderr_stream, &mut std::io::sink());
+        });
+
         let mut s = String::new();
-        if let Err(e) = channel.read_to_string(&mut s) {
+        let stdout_result = channel.read_to_string(&mut s);
+
+        // join first so even the stdout error path does not leak the reader
+        if stderr_thread.join().is_err() {
+            error!("stderr reader panicked");
+            return RunResult::Err(RunOutput("Failed to read command stderr".to_string(), -8));
+        }
+
+        if let Err(e) = stdout_result {
             error!("Failed to read command output: {}", e);
             return RunResult::Err(RunOutput(format!("Failed to read command output: {}", e), -6));
         }
-        
+
         if let Err(e) = channel.wait_close() {
             error!("Failed to close channel: {}", e);
             return RunResult::Err(RunOutput(format!("Failed to close channel: {}", e), -7));

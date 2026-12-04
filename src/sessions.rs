@@ -76,16 +76,29 @@ pub fn attend_message<'a>(command: String, sessions: &'a Sessions) -> (String, O
     let request: Result<SeqRequest, _> = serde_json::from_str(&command);
     match request {
         Ok(req) => {
-            debug!(
-                "Requested: {:?}",
-                serde_json::to_string_pretty(&req).unwrap()
-            );
+            match &req.msg {
+                // Login holds the cleartext password; Previous/Acknowledge
+                // hold bearer tokens. None of them are ever serialized here.
+                Request::Login { user, .. } => {
+                    debug!("Login request (user: {:?}, password hidden)", user)
+                }
+                Request::Previous { token: Some(_) } => {
+                    debug!("Previous request (token: hidden)")
+                }
+                Request::Acknowledge { token: Some(_) } => {
+                    debug!("Acknowledge request (token: hidden)")
+                }
+                _ => debug!(
+                    "Requested: {:?}",
+                    serde_json::to_string_pretty(&req).unwrap()
+                ),
+            }
             let (outcome, new_state) = handle_anonymous_command(req.msg, sessions);
             let response = SeqResponse {
                 id: req.id,
                 msg: outcome,
             };
-            debug!("Replied: {:?}", response);
+            debug!("Replied: {}", reply_summary(&response.msg));
             (serde_json::to_string(&response).unwrap(), new_state)
         }
         Err(e) => {
@@ -100,6 +113,20 @@ pub fn attend_message<'a>(command: String, sessions: &'a Sessions) -> (String, O
     }
 }
 
+/// Log-safe reply summary: omits command output and session tokens.
+fn reply_summary(response: &Response) -> String {
+    match response {
+        Response::Outcome { code, .. } => format!("Outcome(exit {code}, output omitted)"),
+        Response::Authentication { code, .. } => {
+            format!("Authentication(code {code}, token hidden)")
+        }
+        Response::Pong { new_token, .. } => {
+            format!("Pong(new_token: {})", new_token.is_some())
+        }
+        _ => format!("{response:?}"),
+    }
+}
+
 pub fn attend_session_message(
     command: String,
     session: &Session,
@@ -108,18 +135,32 @@ pub fn attend_session_message(
     let request: Result<SeqRequest, _> = serde_json::from_str(&command);
     match request {
         Ok(req) => {
-            debug!(
-                "Requested: {:?}",
-                serde_json::to_string_pretty(&req).unwrap()
-            );
+            match &req.msg {
+                // Login holds the cleartext password; Previous/Acknowledge
+                // hold bearer tokens. None of them are ever serialized here.
+                Request::Login { user, .. } => {
+                    debug!("Login request (user: {:?}, password hidden)", user)
+                }
+                Request::Previous { token: Some(_) } => {
+                    debug!("Previous request (token: hidden)")
+                }
+                Request::Acknowledge { token: Some(_) } => {
+                    debug!("Acknowledge request (token: hidden)")
+                }
+                _ => debug!(
+                    "Requested: {:?}",
+                    serde_json::to_string_pretty(&req).unwrap()
+                ),
+            }
             let (outcome, rotated) = handle_session_command(req.msg, session, sessions);
-            // Touched before handling would hide an elapsed period from the
-            // Ping's rotation check; a pending token is still offered below.
+            // Refresh after handling: touching first would hide an elapsed
+            // period from the Ping's rotation check.
+            sessions.touch(session.token);
             let response = SeqResponse {
                 id: req.id,
                 msg: outcome,
             };
-            debug!("Replied: {:?}", response);
+            debug!("Replied: {}", reply_summary(&response.msg));
             (serde_json::to_string(&response).unwrap(), rotated)
         }
         Err(e) => {
@@ -146,7 +187,8 @@ impl Session {
         let _ = &self.shell;
         match self.provider.run_command(&self.shell, command) {
             RunResult::Ok(RunOutput(response, code)) => {
-                info!("DONE {command}: {response}");
+                // Output may hold secrets read from the machine; log exit only.
+                info!("DONE {command}: exit {code}");
                 Response::Outcome { response, code }
             }
             RunResult::Err(RunOutput(reason, code)) => {
@@ -241,7 +283,8 @@ impl Sessions {
         entry.pending_token = None;
         entry.last_activity = Instant::now();
         entries.insert(new_token, entry);
-        info!("Session token rotated: {} -> {}", current_token, new_token);
+        // Tokens are bearer credentials; never log their values.
+        info!("Session token rotated");
         (Response::Acknowledged { code: 0 }, Some(new_token))
     }
     pub fn do_login<'a>(&self, user: String, password: String) -> (Response, Option<Session>) {
